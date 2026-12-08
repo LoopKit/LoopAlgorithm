@@ -127,6 +127,52 @@ class InsulinMathTests: XCTestCase {
         XCTAssertEqual(effects.last!.quantity.doubleValue(for: .milligramsPerDeciliter), -500, accuracy: 0.5)
     }
 
+    func testGlucoseEffectsMidAbsorptionISFMatchesEveryDoseSum() {
+        let startDate = dateFormatter.date(from: "2015-10-15T00:00:00")!
+        func t(_ offset: TimeInterval) -> Date { return startDate.addingTimeInterval(offset) }
+
+        var doses: [BasalRelativeDose] = []
+        for step in 0..<(24 * 12) {
+            let doseStart = t(.minutes(5 * Double(step)))
+            let rate = [0.0, 0.4, 1.2, 2.0, -0.6][step % 5]
+            doses.append(BasalRelativeDose(type: .basal(scheduledRate: 0.8), startDate: doseStart, endDate: doseStart.addingTimeInterval(.minutes(5)), volume: rate * 5 / 60))
+            if step % 7 == 0 {
+                doses.append(BasalRelativeDose(type: .bolus, startDate: doseStart, endDate: doseStart.addingTimeInterval(60), volume: 0.3, insulinModel: ExponentialInsulinModelPreset.fiasp))
+            }
+        }
+        let sensitivity: [AbsoluteScheduleValue<LoopQuantity>] = (0..<6).map {
+            AbsoluteScheduleValue(startDate: t(.hours(6 * Double($0))), endDate: t(.hours(6 * Double($0 + 1))), value: LoopQuantity(unit: .milligramsPerDeciliter, doubleValue: [45, 55, 50, 60][$0 % 4]))
+        }
+
+        func everyDoseSum(_ doses: [BasalRelativeDose]) -> [Double] {
+            let effects = doses.glucoseEffectsMidAbsorptionISF(insulinSensitivityHistory: sensitivity)
+            var running = 0.0
+            return effects.enumerated().map { index, effect in
+                guard index > 0 else { return 0 }
+                let lastDate = effects[index - 1].startDate
+                var increment = 0.0
+                for dose in doses {
+                    for segment in sensitivity.filterDateRange(lastDate, effect.startDate) {
+                        let segStart = max(lastDate, segment.startDate)
+                        let segEnd = min(effect.startDate, segment.endDate)
+                        if segStart != segEnd {
+                            increment += dose.glucoseEffect(during: DateInterval(start: segStart, end: segEnd), insulinSensitivity: segment.value.doubleValue(for: .milligramsPerDeciliter), delta: .minutes(5))
+                        }
+                    }
+                }
+                running += increment
+                return running
+            }
+        }
+
+        var shuffled = doses
+        shuffled.swapAt(3, doses.count - 4)
+        for input in [doses, shuffled] {
+            let effects = input.glucoseEffectsMidAbsorptionISF(insulinSensitivityHistory: sensitivity).map { $0.quantity.doubleValue(for: .milligramsPerDeciliter) }
+            XCTAssertEqual(effects, everyDoseSum(input))
+        }
+    }
+
     func testGlucoseEffectFromShortTempBasal() {
         let startDate = dateFormatter.date(from: "2015-07-13T12:02:37")!
         let endDate = dateFormatter.date(from: "2015-07-13T12:07:37")!

@@ -378,13 +378,16 @@ extension Collection {
         var values = [GlucoseEffect]()
         let mgdL = LoopUnit.milligramsPerDeciliter
 
-        repeat {
-            let value = reduce(0.0) { (value, entry) -> Double in
-                guard let isf = insulinSensitivities.closestPrior(to: entry.startDate), let cr = carbRatios.closestPrior(to: entry.startDate) else {
-                    preconditionFailure("Insulin Sensitivities and Carb Ratios must cover all CarbStatus start dates")
-                }
-                let csf = isf.value.doubleValue(for: mgdL) / cr.value
+        let entries = map { entry -> (entry: CarbStatus<T>, csf: Double) in
+            guard let isf = insulinSensitivities.closestPrior(to: entry.startDate), let cr = carbRatios.closestPrior(to: entry.startDate) else {
+                preconditionFailure("Insulin Sensitivities and Carb Ratios must cover all CarbStatus start dates")
+            }
+            return (entry, isf.value.doubleValue(for: mgdL) / cr.value)
+        }
 
+        repeat {
+            let value = entries.reduce(0.0) { (value, item) -> Double in
+                let (entry, csf) = item
                 return value + csf * entry.dynamicAbsorbedCarbs(
                     at: date,
                     absorptionTime: entry.absorptionTime ?? defaultAbsorptionTime,
