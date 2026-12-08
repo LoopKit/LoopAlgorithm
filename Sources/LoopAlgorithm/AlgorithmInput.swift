@@ -56,12 +56,17 @@ public protocol AlgorithmInput {
     /// When nil it is computed from `glucoseHistory` if that holds at least a day of readings; otherwise
     /// the band runs at full depth.
     var volatilityBaseline: Double? { get }
+    /// The `slowRetrospectiveCorrection` experiment's level, from `Algorithm.slowRetrospectiveCorrectionLevel(input:)`
+    /// on an input holding the experiment's whole window. When set, the run uses it instead of computing the
+    /// level, so the input needs only the usual history. When nil the level is computed from this input.
+    var slowRetrospectiveCorrectionLevel: Double? { get }
 }
 
 public extension AlgorithmInput {
     var emulation: AlgorithmEmulationOptions? { nil }
     var experiments: Set<ExperimentOption> { [] }
     var volatilityBaseline: Double? { nil }
+    var slowRetrospectiveCorrectionLevel: Double? { nil }
 }
 
 extension AlgorithmInput {

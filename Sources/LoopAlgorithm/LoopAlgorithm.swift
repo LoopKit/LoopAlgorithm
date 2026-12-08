@@ -810,6 +810,131 @@ public struct Algorithm {
         return bolus
     }
 
+    struct CheckedInput {
+        var latestGlucose: any GlucoseSampleValue
+        var forecastEnd: Date
+        var scheduledBasalRate: Double
+        var suspendThreshold: LoopQuantity
+    }
+
+    /// The checks every run makes before forecasting, and the values they read.
+    static func checkedInput<LoopAlgorithmInputType: AlgorithmInput>(_ input: LoopAlgorithmInputType) throws -> CheckedInput {
+        let scheduledSensitivity = input.sensitivityQuantities
+        let correctionTargets = input.targetQuantities
+        let suspendThresholdSetting = input.suspendThresholdQuantity
+
+        guard let latestGlucose = input.glucoseHistory.last else {
+            throw AlgorithmError.missingGlucose
+        }
+
+        guard input.predictionStart.timeIntervalSince(latestGlucose.startDate) < inputDataRecencyInterval else {
+            throw AlgorithmError.glucoseTooOld
+        }
+
+        // When running the algorithm for automated dosing, future basal should not be included
+        if let basalEnd = input.doses.filter({ $0.deliveryType == .basal }).map({ $0.endDate }).max() {
+            guard !input.recommendationType.automated || basalEnd <= input.predictionStart else {
+                throw AlgorithmError.futureBasalNotAllowed
+            }
+        }
+
+        let forecastEnd = input.predictionStart.addingTimeInterval(input.recommendationInsulinModel.effectDuration).dateCeiledToTimeInterval(GlucoseMath.defaultDelta)
+
+        let glucoseStart = input.glucoseHistory.first?.startDate ?? input.predictionStart
+
+        // Make sure ISF covers needed timeline
+        let recommendationEffectInterval = DateInterval(
+            start: input.predictionStart,
+            duration: input.recommendationInsulinModel.effectDuration)
+        let neededISFInterval = timelineIntervalForSensitivity(
+            doses: input.doses,
+            glucoseHistoryStart: glucoseStart,
+            recommendationEffectInterval: recommendationEffectInterval
+        )
+        guard let sensitivityStartDate = scheduledSensitivity.first?.startDate, sensitivityStartDate <= neededISFInterval.start else {
+            throw AlgorithmError.sensitivityTimelineStartsTooLate
+        }
+        guard let sensitivityEndDate = scheduledSensitivity.last?.endDate, sensitivityEndDate >= neededISFInterval.end else {
+            throw AlgorithmError.sensitivityTimelineEndsTooEarly
+        }
+
+        // Make sure carb ratio and ISF cover every carb entry
+        if let oldestCarbEntry = input.carbEntries.map({ $0.startDate }).min() {
+            guard
+                let carbRatioStart = input.carbRatio.first?.startDate, carbRatioStart <= oldestCarbEntry,
+                let sensitivityStart = input.sensitivityMgdlPerUnit.first?.startDate, sensitivityStart <= oldestCarbEntry
+            else {
+                throw AlgorithmError.carbRatioOrSensitivityStartsAfterCarbEntry
+            }
+        }
+
+        // Make sure Basal covers needed timeline
+        guard let scheduledBasalRate = input.basal.closestPrior(to: input.predictionStart)?.value else {
+            throw AlgorithmError.basalTimelineIncomplete
+        }
+
+        guard let suspendThreshold = suspendThresholdSetting ?? correctionTargets.closestPrior(to: input.predictionStart)?.value.lowerBound else {
+            throw AlgorithmError.missingSuspendThreshold
+        }
+
+        return CheckedInput(latestGlucose: latestGlucose, forecastEnd: forecastEnd, scheduledBasalRate: scheduledBasalRate, suspendThreshold: suspendThreshold)
+    }
+
+    /// The forecast a run makes at `sensitivity`.
+    static func forecast<LoopAlgorithmInputType: AlgorithmInput>(
+        input: LoopAlgorithmInputType,
+        sensitivity: [AbsoluteScheduleValue<LoopQuantity>]
+    ) -> LoopPrediction<LoopAlgorithmInputType.CarbType> {
+        generatePrediction(
+            start: input.predictionStart,
+            glucoseHistory: input.glucoseHistory,
+            doses: input.doses,
+            carbEntries: input.carbEntries,
+            basal: input.basal,
+            sensitivity: sensitivity,
+            carbRatio: input.carbRatio,
+            target: input.targetQuantities,
+            algorithmEffectsOptions: .all,
+            useIntegralRetrospectiveCorrection: input.useIntegralRetrospectiveCorrection,
+            includingPositiveVelocityAndRC: input.includePositiveVelocityAndRC,
+            useMidAbsorptionISF: input.useMidAbsorptionISF,
+            carbAbsorptionModel: input.carbAbsorptionModel.model,
+            gradualTransitionsThreshold: input.gradualTransitionsThreshold,
+            emulation: input.emulation ?? AlgorithmEmulationOptions(),
+            experiments: input.experiments
+        )
+    }
+
+    /// The slow retrospective correction level from the forecast at the scheduled sensitivity.
+    static func slowRetrospectiveCorrectionLevel<LoopAlgorithmInputType: AlgorithmInput>(
+        prediction: LoopPrediction<LoopAlgorithmInputType.CarbType>,
+        input: LoopAlgorithmInputType,
+        parameters: ExperimentParameters.SlowRetrospectiveCorrection
+    ) -> Double {
+        let windowStart = input.predictionStart.addingTimeInterval(-parameters.window)
+        let carbEffects = prediction.effects.carbStatus.dynamicGlucoseEffects(
+            from: windowStart.addingTimeInterval(-GlucoseMath.defaultDelta),
+            carbRatios: input.carbRatio,
+            insulinSensitivities: input.sensitivityQuantities,
+            absorptionModel: input.carbAbsorptionModel.model)
+        return slowRetrospectiveCorrectionLevel(
+            counteraction: prediction.effects.insulinCounteraction, carbEffects: carbEffects,
+            now: input.predictionStart, parameters: parameters)
+    }
+
+    /// The `slowRetrospectiveCorrection` experiment's level for `input`, to pass to later runs as
+    /// `AlgorithmInput.slowRetrospectiveCorrectionLevel`. `input` must hold the experiment's whole window
+    /// (72 hours of glucose, with the doses and carbs that explain it). Nil when the experiment is not
+    /// enabled; throws what `run(input:)` would fail with.
+    public static func slowRetrospectiveCorrectionLevel<LoopAlgorithmInputType: AlgorithmInput>(input: LoopAlgorithmInputType) throws -> Double? {
+        guard let parameters = ExperimentParameters(experiments: input.experiments, volatilityBaseline: nil).slowRetrospectiveCorrection else {
+            return nil
+        }
+        _ = try checkedInput(input)
+        let prediction = forecast(input: input, sensitivity: input.sensitivityQuantities)
+        return slowRetrospectiveCorrectionLevel(prediction: prediction, input: input, parameters: parameters)
+    }
+
     /// Runs the algorithm: forecasts glucose and recommends a dose.
     ///
     /// Inputs are plain numbers in fixed units: glucose and targets in mg/dL, sensitivity in mg/dL per unit,
@@ -843,79 +968,14 @@ public struct Algorithm {
         var slowRetrospectiveCorrection: SlowRetrospectiveCorrectionOutput?
 
         do {
-            guard let latestGlucose = input.glucoseHistory.last else {
-                throw AlgorithmError.missingGlucose
-            }
-
-            guard input.predictionStart.timeIntervalSince(latestGlucose.startDate) < inputDataRecencyInterval else {
-                throw AlgorithmError.glucoseTooOld
-            }
-
-            // When running the algorithm for automated dosing, future basal should not be included
-            if let basalEnd = input.doses.filter({ $0.deliveryType == .basal }).map({ $0.endDate }).max() {
-                guard !input.recommendationType.automated || basalEnd <= input.predictionStart else {
-                    throw AlgorithmError.futureBasalNotAllowed
-                }
-            }
-
-            let forecastEnd = input.predictionStart.addingTimeInterval(input.recommendationInsulinModel.effectDuration).dateCeiledToTimeInterval(GlucoseMath.defaultDelta)
-
-            let glucoseStart = input.glucoseHistory.first?.startDate ?? input.predictionStart
-
-            // Make sure ISF covers needed timeline
-            let recommendationEffectInterval = DateInterval(
-                start: input.predictionStart,
-                duration: input.recommendationInsulinModel.effectDuration)
-            let neededISFInterval = timelineIntervalForSensitivity(
-                doses: input.doses,
-                glucoseHistoryStart: glucoseStart,
-                recommendationEffectInterval: recommendationEffectInterval
-            )
-            guard let sensitivityStartDate = scheduledSensitivity.first?.startDate, sensitivityStartDate <= neededISFInterval.start else {
-                throw AlgorithmError.sensitivityTimelineStartsTooLate
-            }
-            guard let sensitivityEndDate = scheduledSensitivity.last?.endDate, sensitivityEndDate >= neededISFInterval.end else {
-                throw AlgorithmError.sensitivityTimelineEndsTooEarly
-            }
-
-            // Make sure carb ratio and ISF cover every carb entry
-            if let oldestCarbEntry = input.carbEntries.map({ $0.startDate }).min() {
-                guard
-                    let carbRatioStart = input.carbRatio.first?.startDate, carbRatioStart <= oldestCarbEntry,
-                    let sensitivityStart = input.sensitivityMgdlPerUnit.first?.startDate, sensitivityStart <= oldestCarbEntry
-                else {
-                    throw AlgorithmError.carbRatioOrSensitivityStartsAfterCarbEntry
-                }
-            }
-
-            // Make sure Basal covers needed timeline
-            guard let scheduledBasalRate = input.basal.closestPrior(to: input.predictionStart)?.value else {
-                throw AlgorithmError.basalTimelineIncomplete
-            }
-
-            guard let suspendThreshold = suspendThresholdSetting ?? correctionTargets.closestPrior(to: input.predictionStart)?.value.lowerBound else {
-                throw AlgorithmError.missingSuspendThreshold
-            }
+            let checked = try checkedInput(input)
+            let latestGlucose = checked.latestGlucose
+            let forecastEnd = checked.forecastEnd
+            let scheduledBasalRate = checked.scheduledBasalRate
+            let suspendThreshold = checked.suspendThreshold
 
             func predict(sensitivity: [AbsoluteScheduleValue<LoopQuantity>]) -> LoopPrediction<LoopAlgorithmInputType.CarbType> {
-                generatePrediction(
-                    start: input.predictionStart,
-                    glucoseHistory: input.glucoseHistory,
-                    doses: input.doses,
-                    carbEntries: input.carbEntries,
-                    basal: input.basal,
-                    sensitivity: sensitivity,
-                    carbRatio: input.carbRatio,
-                    target: correctionTargets,
-                    algorithmEffectsOptions: .all,
-                    useIntegralRetrospectiveCorrection: input.useIntegralRetrospectiveCorrection,
-                    includingPositiveVelocityAndRC: input.includePositiveVelocityAndRC,
-                    useMidAbsorptionISF: input.useMidAbsorptionISF,
-                    carbAbsorptionModel: input.carbAbsorptionModel.model,
-                    gradualTransitionsThreshold: input.gradualTransitionsThreshold,
-                    emulation: input.emulation ?? AlgorithmEmulationOptions(),
-                    experiments: input.experiments
-                )
+                forecast(input: input, sensitivity: sensitivity)
             }
             prediction = predict(sensitivity: scheduledSensitivity)
 
@@ -929,15 +989,8 @@ public struct Algorithm {
             // then uses ISF × multiplier throughout.
             var sensitivity = scheduledSensitivity
             if let slow = experimentParameters.slowRetrospectiveCorrection {
-                let windowStart = input.predictionStart.addingTimeInterval(-slow.window)
-                let carbEffects = prediction.effects.carbStatus.dynamicGlucoseEffects(
-                    from: windowStart.addingTimeInterval(-GlucoseMath.defaultDelta),
-                    carbRatios: input.carbRatio,
-                    insulinSensitivities: scheduledSensitivity,
-                    absorptionModel: input.carbAbsorptionModel.model)
-                let level = slowRetrospectiveCorrectionLevel(
-                    counteraction: prediction.effects.insulinCounteraction, carbEffects: carbEffects,
-                    now: input.predictionStart, parameters: slow)
+                let level = input.slowRetrospectiveCorrectionLevel
+                    ?? slowRetrospectiveCorrectionLevel(prediction: prediction, input: input, parameters: slow)
                 let multiplier = slowRetrospectiveCorrectionMultiplier(level: level, parameters: slow)
                 slowRetrospectiveCorrection = SlowRetrospectiveCorrectionOutput(level: level, multiplier: multiplier)
                 if multiplier != 1 {
