@@ -8,7 +8,7 @@
 
 import Foundation
 
-public struct ExponentialInsulinModel {
+public struct ExponentialInsulinModel: Sendable {
     public let actionDuration: TimeInterval
     public let peakActivityTime: TimeInterval
     public let delay: TimeInterval

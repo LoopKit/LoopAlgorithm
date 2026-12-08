@@ -434,7 +434,21 @@ extension Collection where Element == BasalRelativeDose {
         }
 
         let unit = LoopUnit.milligramsPerDeciliter
-        let dosesArray = Array(self)
+        let doses = Array(self)
+        // A dose has no effect on a step that ends before it starts or begins after its effect has finished.
+        let activeStarts = doses.map(\.startDate)
+        let activeEnds = doses.map { $0.endDate.addingTimeInterval($0.insulinModel.effectDuration) }
+        // When doses are in start order, the ones that can be active in a step are a contiguous range.
+        let longestActiveSpan = zip(activeStarts, activeEnds).map { $1.timeIntervalSince($0) }.max() ?? 0
+        let sortedByStart = zip(activeStarts, activeStarts.dropFirst()).allSatisfy { $0 <= $1 }
+        func firstDose(startingAfter date: Date) -> Int {
+            var low = 0, high = activeStarts.count
+            while low < high {
+                let mid = (low + high) / 2
+                if activeStarts[mid] <= date { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
 
         // Build the list of time points up front. timePoints[i] is the date at
         // which the cumulative effect through that time is recorded.
@@ -474,17 +488,18 @@ extension Collection where Element == BasalRelativeDose {
                     incBuf[i] = 0
                     return
                 }
-                for dose in dosesArray {
-                    for segment in isfSegments {
-                        let segStart = Swift.max(lastDate, segment.startDate)
-                        let segEnd   = Swift.min(date,    segment.endDate)
-                        if segStart != segEnd {
-                            inc += dose.glucoseEffect(
-                                during: DateInterval(start: segStart, end: segEnd),
-                                insulinSensitivity: segment.value.doubleValue(for: unit),
-                                delta: delta
-                            )
-                        }
+                let segments = isfSegments.compactMap { segment -> (DateInterval, Double)? in
+                    let segStart = Swift.max(lastDate, segment.startDate)
+                    let segEnd   = Swift.min(date,    segment.endDate)
+                    guard segStart != segEnd else { return nil }
+                    return (DateInterval(start: segStart, end: segEnd), segment.value.doubleValue(for: unit))
+                }
+                let candidates = sortedByStart
+                    ? firstDose(startingAfter: lastDate.addingTimeInterval(-longestActiveSpan - 1))..<firstDose(startingAfter: date)
+                    : 0..<doses.count
+                for d in candidates where date > activeStarts[d] && lastDate < activeEnds[d] {
+                    for (interval, isf) in segments {
+                        inc += doses[d].glucoseEffect(during: interval, insulinSensitivity: isf, delta: delta)
                     }
                 }
                 incBuf[i] = inc
