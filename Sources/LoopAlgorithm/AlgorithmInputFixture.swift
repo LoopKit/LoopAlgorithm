@@ -39,6 +39,7 @@ public struct AlgorithmInputFixture: AlgorithmInput {
     /// Optional experiments; absent in existing fixtures, which therefore run standard LoopAlgorithm.
     public var experiments: Set<ExperimentOption> = []
     public var volatilityBaseline: Double?
+    public var slowRetrospectiveCorrectionLevel: Double?
 
     public var recommendationInsulinModel: InsulinModel {
         recommendationInsulinType.insulinModel
@@ -152,6 +153,7 @@ extension AlgorithmInputFixture: Codable {
         self.emulation = try container.decodeIfPresent(AlgorithmEmulationOptions.self, forKey: .emulation)
         self.experiments = Set(try container.decodeIfPresent([ExperimentOption].self, forKey: .experiments) ?? [])
         self.volatilityBaseline = try container.decodeIfPresent(Double.self, forKey: .volatilityBaseline)
+        self.slowRetrospectiveCorrectionLevel = try container.decodeIfPresent(Double.self, forKey: .slowRetrospectiveCorrectionLevel)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -191,6 +193,7 @@ extension AlgorithmInputFixture: Codable {
             try container.encode(experiments.map(\.rawValue).sorted(), forKey: .experiments)
         }
         try container.encodeIfPresent(volatilityBaseline, forKey: .volatilityBaseline)
+        try container.encodeIfPresent(slowRetrospectiveCorrectionLevel, forKey: .slowRetrospectiveCorrectionLevel)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -216,6 +219,7 @@ extension AlgorithmInputFixture: Codable {
         case emulation
         case experiments
         case volatilityBaseline
+        case slowRetrospectiveCorrectionLevel
     }
 }
 

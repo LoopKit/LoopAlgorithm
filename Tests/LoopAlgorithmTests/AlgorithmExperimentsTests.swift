@@ -348,6 +348,74 @@ final class AlgorithmExperimentsTests: XCTestCase {
         XCTAssertGreaterThan(slow.recommendation!.automatic!.bolusUnits!, standard.recommendation!.automatic!.bolusUnits!)
     }
 
+    /// 36 hours of history with a basal pattern, boluses and meals, and the usual 16 h / 12 h window trimmed from it.
+    private func slowRCInputs() -> (full: AlgorithmInputFixture, short: AlgorithmInputFixture) {
+        let now = ISO8601DateFormatter().date(from: "2024-01-03T12:00:00+0000")!
+        var full = AlgorithmInputFixture.mock(for: now)
+        full.recommendationType = .automaticBolus
+        full.useMidAbsorptionISF = true
+        full.experiments = [.slowRetrospectiveCorrection]
+        let start = now.addingTimeInterval(.hours(-36))
+        full.glucoseHistory = glucoseSeries((0..<(30 * 12)).map { 140 + 50 * sin(Double($0) / 20) }, endingAt: now.addingTimeInterval(.minutes(-1)))
+        full.doses = (0..<(36 * 12)).flatMap { step -> [FixtureInsulinDose] in
+            let doseStart = start.addingTimeInterval(.minutes(5 * Double(step)))
+            let rate = [0.0, 0.4, 1.2, 2.0][step % 4]
+            var doses = [FixtureInsulinDose(deliveryType: .basal, startDate: doseStart, endDate: doseStart.addingTimeInterval(.minutes(5)), volume: rate * 5 / 60, insulinType: .novolog)]
+            if step % 3 == 0 {
+                doses.append(FixtureInsulinDose(deliveryType: .bolus, startDate: doseStart, endDate: doseStart.addingTimeInterval(60), volume: 0.15, insulinType: .novolog))
+            }
+            return doses
+        }
+        full.carbEntries = stride(from: 0.0, to: 36, by: 6).map { FixtureCarbEntry(absorptionTime: .hours(3), startDate: start.addingTimeInterval(.hours($0)), grams: 45) }
+        let schedule = { (values: [Double]) in
+            (0..<10).map { AbsoluteScheduleValue(startDate: start.addingTimeInterval(.hours(-12 + 6 * Double($0))), endDate: start.addingTimeInterval(.hours(-6 + 6 * Double($0))), value: values[$0 % values.count]) }
+        }
+        full.basal = schedule([0.9, 1.1, 1.0, 0.8])
+        full.sensitivityMgdlPerUnit = schedule([45, 55, 50, 60])
+        full.carbRatio = schedule([10, 12, 11, 9])
+
+        var short = full
+        short.doses = full.doses.filter { $0.endDate > now.addingTimeInterval(.hours(-16)) }
+        short.glucoseHistory = full.glucoseHistory.filter { $0.startDate >= now.addingTimeInterval(.hours(-12)) }
+        short.carbEntries = full.carbEntries.filter { $0.startDate >= now.addingTimeInterval(.hours(-12)) }
+        return (full, short)
+    }
+
+    func testSlowRCPrecomputedLevelGivesTheFullWindowRun() throws {
+        var (full, short) = slowRCInputs()
+        let level = try XCTUnwrap(try Algorithm.slowRetrospectiveCorrectionLevel(input: full))
+        let fullOutput = Algorithm.run(input: full)
+        XCTAssertEqual(level, fullOutput.slowRetrospectiveCorrection?.level)
+        XCTAssertNotEqual(fullOutput.slowRetrospectiveCorrection?.multiplier, 1)
+
+        // The usual window alone sees too little history for the level.
+        XCTAssertNotEqual(Algorithm.run(input: short).slowRetrospectiveCorrection?.level, level)
+
+        short.slowRetrospectiveCorrectionLevel = level
+        let shortOutput = Algorithm.run(input: short)
+        XCTAssertEqual(shortOutput.slowRetrospectiveCorrection?.level, level)
+        XCTAssertEqual(shortOutput.slowRetrospectiveCorrection?.multiplier, fullOutput.slowRetrospectiveCorrection?.multiplier)
+        XCTAssertEqual(shortOutput.recommendation, fullOutput.recommendation)
+        let fullForecast = fullOutput.predictedGlucose.map { $0.quantity.doubleValue(for: unit) }
+        let shortForecast = shortOutput.predictedGlucose.map { $0.quantity.doubleValue(for: unit) }
+        XCTAssertEqual(fullForecast.count, shortForecast.count)
+        for (a, b) in zip(fullForecast, shortForecast) {
+            XCTAssertEqual(a, b, accuracy: 1e-9)
+        }
+    }
+
+    func testSlowRCLevelIsNilWithoutTheExperiment() throws {
+        var (full, _) = slowRCInputs()
+        full.experiments = []
+        XCTAssertNil(try Algorithm.slowRetrospectiveCorrectionLevel(input: full))
+    }
+
+    func testSlowRCLevelThrowsWhatTheRunWould() {
+        var (full, _) = slowRCInputs()
+        full.glucoseHistory = []
+        XCTAssertThrowsError(try Algorithm.slowRetrospectiveCorrectionLevel(input: full))
+    }
+
     func testTargetLoweredFloors() {
         let now = Date()
         let target: QuantityRangeTimeline = [AbsoluteScheduleValue(startDate: now, endDate: now.addingTimeInterval(.hours(1)),
@@ -366,11 +434,13 @@ final class AlgorithmExperimentsTests: XCTestCase {
         var input = loadScenario("suspend")
         input.experiments = [.guardAndRunway]
         input.volatilityBaseline = 4.2
+        input.slowRetrospectiveCorrectionLevel = -1.5
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         let back = try decoder.decode(AlgorithmInputFixture.self, from: encoder.encode(input))
         XCTAssertEqual(back.experiments, [.guardAndRunway])
         XCTAssertEqual(back.volatilityBaseline, 4.2)
+        XCTAssertEqual(back.slowRetrospectiveCorrectionLevel, -1.5)
         XCTAssertEqual(ExperimentOption.allCases, [.guardAndRunway, .integralRetrospectiveCorrection, .glucoseBasedApplicationFactor,
                                                    .slowRetrospectiveCorrection])
     }
