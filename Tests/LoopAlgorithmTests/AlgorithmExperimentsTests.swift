@@ -321,9 +321,44 @@ final class AlgorithmExperimentsTests: XCTestCase {
     func testSlowRCMultiplierClamps() {
         let p = ExperimentParameters.SlowRetrospectiveCorrection()
         XCTAssertEqual(Algorithm.slowRetrospectiveCorrectionMultiplier(level: 0, parameters: p), 1)
-        XCTAssertEqual(Algorithm.slowRetrospectiveCorrectionMultiplier(level: 2, parameters: p), 0.9, accuracy: 1e-12)
+        // Derived from the parameter rather than restated, so a gain change does not need this edited.
+        XCTAssertEqual(Algorithm.slowRetrospectiveCorrectionMultiplier(level: 2, parameters: p), 1 - 2 * p.gain, accuracy: 1e-12)
         XCTAssertEqual(Algorithm.slowRetrospectiveCorrectionMultiplier(level: 20, parameters: p), 0.7)
         XCTAssertEqual(Algorithm.slowRetrospectiveCorrectionMultiplier(level: -20, parameters: p), 1.3)
+    }
+
+    func testSlowRCResidualClipBoundsOneIntervalsContribution() {
+        let now = ISO8601DateFormatter().date(from: "2024-01-03T12:00:00+0000")!
+        var p = ExperimentParameters.SlowRetrospectiveCorrection()
+        let noCarbs: [GlucoseEffect] = []
+
+        // A steady rise well inside the clip is untouched by it: clipped and unclipped agree.
+        let gentle = counteraction(2, hours: 100, endingAt: now)
+        p.residualClip = 0
+        let gentleUnclipped = Algorithm.slowRetrospectiveCorrectionLevel(
+            counteraction: gentle, carbEffects: noCarbs, now: now, parameters: p)
+        p.residualClip = 3
+        let gentleClipped = Algorithm.slowRetrospectiveCorrectionLevel(
+            counteraction: gentle, carbEffects: noCarbs, now: now, parameters: p)
+        XCTAssertEqual(gentleClipped, gentleUnclipped, accuracy: 1e-9)
+
+        // A rise far outside it is bounded by the clip rather than by the level's clamp: the level
+        // settles at the clip, not at the residual, so one interval cannot carry the level further
+        // than many ordinary ones would.
+        let steep = counteraction(40, hours: 100, endingAt: now)
+        p.residualClip = 0
+        let steepUnclipped = Algorithm.slowRetrospectiveCorrectionLevel(
+            counteraction: steep, carbEffects: noCarbs, now: now, parameters: p)
+        p.residualClip = 3
+        let steepClipped = Algorithm.slowRetrospectiveCorrectionLevel(
+            counteraction: steep, carbEffects: noCarbs, now: now, parameters: p)
+        // The average starts at zero and only sees `window`, so with a clipped residual it approaches
+        // the clip from below rather than reaching it: clip * (1 - exp(-window / timeConstant)).
+        // Derived rather than written down -- 3.0 looks right and is the asymptote, not this limit.
+        let limit = p.residualClip * (1 - exp(-p.window / p.timeConstant))
+        XCTAssertEqual(steepClipped, limit, accuracy: 1e-6)
+        XCTAssertLessThan(steepClipped, p.residualClip)
+        XCTAssertGreaterThan(steepUnclipped, 30)   // unclipped it tracks the residual itself
     }
 
     func testSlowRCDosesMoreWhenGlucoseKeepsRisingUnexplained() {
