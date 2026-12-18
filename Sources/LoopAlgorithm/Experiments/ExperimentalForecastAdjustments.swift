@@ -123,7 +123,10 @@ extension Algorithm {
             }
             let iceChange = ice.effect.quantity.doubleValue(for: unit)
             guard iceChange.isFinite, carb.isFinite else { continue }
-            let residual = (iceChange - carb) * .minutes(5) / duration
+            var residual = (iceChange - carb) * .minutes(5) / duration
+            if parameters.residualClip > 0 {
+                residual = Swift.max(-parameters.residualClip, Swift.min(parameters.residualClip, residual))
+            }
             let decay = exp(-duration / parameters.timeConstant)
             level = decay * level + (1 - decay) * residual
         }

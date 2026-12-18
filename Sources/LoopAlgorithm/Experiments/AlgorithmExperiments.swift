@@ -138,9 +138,17 @@ struct ExperimentParameters: Equatable {
 
     struct SlowRetrospectiveCorrection: Equatable {
         var timeConstant: TimeInterval = .hours(24)
-        var gain = 0.05                  // ISF multiplier change per mg/dL per 5 min of level
+        var gain = 0.10                  // ISF multiplier change per mg/dL per 5 min of level
         var minMultiplier = 0.7
         var maxMultiplier = 1.3
         var window: TimeInterval = .hours(72)
+        /// Each interval's residual is clipped to +/- this, in mg/dL per 5 min, before it enters the
+        /// average. The level is meant to track a person's *background* insulin need, and a single
+        /// unannounced meal or a compression low can put one interval far outside anything a change
+        /// in need produces; without a clip those intervals move the level more than the weeks of
+        /// ordinary data around them. Clipping bounds each interval's contribution without bounding
+        /// the level, so a real change in need still accumulates -- it just has to do so from many
+        /// intervals rather than from one. Set to 0 to disable.
+        var residualClip = 3.0
     }
 }
