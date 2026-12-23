@@ -326,15 +326,20 @@ public struct Algorithm {
                 integralClamp = IntegralRCClampSettings(insulinSensitivity: isf, basalRate: basalRate, correctionRange: correctionRange)
             }
 
-            retrospectiveCorrectionEffects = rc.computeEffect(
-                startingAt: latestGlucose,
-                retrospectiveGlucoseDiscrepanciesSummed: retrospectiveGlucoseDiscrepanciesSummed,
-                recencyInterval: TimeInterval(minutes: 15),
-                integralClamp: integralClamp,
-                retrospectiveCorrectionGroupingInterval: LoopMath.retrospectiveCorrectionGroupingInterval
-            )
+            // A fingerstick is usually entered because the CGM is in doubt, so the CGM readings
+            // before it don't add a trend or a retrospective correction to the forecast.
+            let usesGlucoseHistoryEffects = !latestGlucose.wasUserEntered
 
-            totalRetrospectiveCorrectionEffect = rc.totalGlucoseCorrectionEffect
+            if usesGlucoseHistoryEffects {
+                retrospectiveCorrectionEffects = rc.computeEffect(
+                    startingAt: latestGlucose,
+                    retrospectiveGlucoseDiscrepanciesSummed: retrospectiveGlucoseDiscrepanciesSummed,
+                    recencyInterval: TimeInterval(minutes: 15),
+                    integralClamp: integralClamp,
+                    retrospectiveCorrectionGroupingInterval: LoopMath.retrospectiveCorrectionGroupingInterval
+                )
+                totalRetrospectiveCorrectionEffect = rc.totalGlucoseCorrectionEffect
+            }
 
             var effects = [[GlucoseEffect]]()
 
@@ -346,7 +351,7 @@ public struct Algorithm {
                 effects.append(insulinEffects)
             }
 
-            if algorithmEffectsOptions.contains(.retrospection) {
+            if usesGlucoseHistoryEffects, algorithmEffectsOptions.contains(.retrospection) {
                 // Check if glucose data is smooth enough for RC
                 // Use the same input window as retrospective correction             
                 var useRC: Bool = true
@@ -376,7 +381,7 @@ public struct Algorithm {
 
             // Glucose Momentum
             var useMomentum: Bool = true
-            if algorithmEffectsOptions.contains(.momentum) {
+            if usesGlucoseHistoryEffects, algorithmEffectsOptions.contains(.momentum) {
                 let momentumInputData = glucoseHistory.filterDateRange(start.addingTimeInterval(-GlucoseMath.momentumDataInterval), start)
                 momentumEffects = momentumInputData.linearMomentumEffect(velocityMaximum: momentumVelocityMaximum)
                 if !includingPositiveVelocityAndRC, let netMomentum = momentumEffects.netEffect(), netMomentum.quantity.doubleValue(for: .milligramsPerDeciliter) > 0 {
@@ -598,20 +603,24 @@ public struct Algorithm {
                 integralClamp = IntegralRCClampSettings(insulinSensitivity: isf, basalRate: basalRate, correctionRange: correctionRange)
             }
 
-            retrospectiveCorrectionEffects = rc.computeEffect(
-                startingAt: latestGlucose,
-                retrospectiveGlucoseDiscrepanciesSummed: retrospectiveGlucoseDiscrepanciesSummed,
-                recencyInterval: TimeInterval(minutes: 15),
-                integralClamp: integralClamp,
-                retrospectiveCorrectionGroupingInterval: LoopMath.retrospectiveCorrectionGroupingInterval
-            )
-            totalRetrospectiveCorrectionEffect = rc.totalGlucoseCorrectionEffect
+            let usesGlucoseHistoryEffects = !latestGlucose.wasUserEntered
+
+            if usesGlucoseHistoryEffects {
+                retrospectiveCorrectionEffects = rc.computeEffect(
+                    startingAt: latestGlucose,
+                    retrospectiveGlucoseDiscrepanciesSummed: retrospectiveGlucoseDiscrepanciesSummed,
+                    recencyInterval: TimeInterval(minutes: 15),
+                    integralClamp: integralClamp,
+                    retrospectiveCorrectionGroupingInterval: LoopMath.retrospectiveCorrectionGroupingInterval
+                )
+                totalRetrospectiveCorrectionEffect = rc.totalGlucoseCorrectionEffect
+            }
 
             var effects = [[GlucoseEffect]]()
             if algorithmEffectsOptions.contains(.carbs)  { effects.append(carbEffects) }
             if algorithmEffectsOptions.contains(.insulin) { effects.append(insulinEffects) }
 
-            if algorithmEffectsOptions.contains(.retrospection) {
+            if usesGlucoseHistoryEffects, algorithmEffectsOptions.contains(.retrospection) {
                 var useRC = true
                 let rcTransitionData = glucoseHistory.filterDateRange(
                     start.addingTimeInterval(-LoopMath.retrospectiveCorrectionGroupingInterval),
@@ -630,7 +639,7 @@ public struct Algorithm {
             }
 
             var useMomentum = true
-            if algorithmEffectsOptions.contains(.momentum) {
+            if usesGlucoseHistoryEffects, algorithmEffectsOptions.contains(.momentum) {
                 let momentumInputData = glucoseHistory.filterDateRange(
                     start.addingTimeInterval(-GlucoseMath.momentumDataInterval), start
                 )
