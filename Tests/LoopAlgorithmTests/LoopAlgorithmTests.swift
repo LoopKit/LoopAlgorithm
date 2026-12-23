@@ -14,13 +14,14 @@ final class LoopAlgorithmTests: XCTestCase {
     private func sample(at date: Date,
                         glucose mgdL: Double,
                         provenance: String = "test",
-                        displayOnly: Bool = false) -> FixtureGlucoseSample {
+                        displayOnly: Bool = false,
+                        userEntered: Bool = false) -> FixtureGlucoseSample {
         FixtureGlucoseSample(
             provenanceIdentifier: provenance,
             startDate: date,
             quantity: LoopQuantity(unit: .milligramsPerDeciliter, doubleValue: mgdL),
             isDisplayOnly: displayOnly,
-            wasUserEntered: false
+            wasUserEntered: userEntered
         )
     }
 
@@ -328,6 +329,53 @@ final class LoopAlgorithmTests: XCTestCase {
 
     }
 
+
+    func testFingerstickDropsTrendAndRetrospectiveCorrectionFromEarlierCGM() {
+        let now = ISO8601DateFormatter().date(from: "2024-01-03T12:00:00+0000")!
+
+        for gap in [5.0, 10.0, 20.0] {
+            let lastCGM = now.addingTimeInterval(.minutes(-gap))
+            let risingCGM = [
+                sample(at: lastCGM.addingTimeInterval(.minutes(-15)), glucose: 100),
+                sample(at: lastCGM.addingTimeInterval(.minutes(-10)), glucose: 120),
+                sample(at: lastCGM.addingTimeInterval(.minutes(-5)), glucose: 140),
+                sample(at: lastCGM, glucose: 160),
+            ]
+
+            var input = AlgorithmInputFixture.mock(for: now)
+            input.glucoseHistory = risingCGM + [sample(at: now, glucose: 180, userEntered: true)]
+            let output = Algorithm.run(input: input)
+
+            XCTAssert(output.effects.momentum.isEmpty, "gap \(gap)")
+            XCTAssert(output.effects.retrospectiveCorrection.isEmpty, "gap \(gap)")
+            XCTAssertNil(output.effects.totalRetrospectiveCorrectionEffect, "gap \(gap)")
+
+            input.glucoseHistory = [sample(at: now, glucose: 180, userEntered: true)]
+            let fingerstickOnly = Algorithm.run(input: input)
+
+            XCTAssertFalse(output.predictedGlucose.isEmpty)
+            XCTAssertEqual(output.predictedGlucose, fingerstickOnly.predictedGlucose, "gap \(gap)")
+            XCTAssertEqual(output.recommendation, fingerstickOnly.recommendation, "gap \(gap)")
+        }
+    }
+
+    func testCGMReadingAfterFingerstickStillUsesTrendAndRetrospectiveCorrection() {
+        let now = ISO8601DateFormatter().date(from: "2024-01-03T12:00:00+0000")!
+
+        var input = AlgorithmInputFixture.mock(for: now)
+        input.glucoseHistory = [
+            sample(at: now.addingTimeInterval(.minutes(-20)), glucose: 100),
+            sample(at: now.addingTimeInterval(.minutes(-15)), glucose: 120),
+            sample(at: now.addingTimeInterval(.minutes(-12)), glucose: 150, userEntered: true),
+            sample(at: now.addingTimeInterval(.minutes(-10)), glucose: 140),
+            sample(at: now.addingTimeInterval(.minutes(-5)), glucose: 160),
+            sample(at: now, glucose: 180),
+        ]
+        let output = Algorithm.run(input: input)
+
+        XCTAssertFalse(output.effects.momentum.isEmpty)
+        XCTAssertFalse(output.effects.retrospectiveCorrection.isEmpty)
+    }
 
     func testMealBolusScenario() {
         let decoder = JSONDecoder()
